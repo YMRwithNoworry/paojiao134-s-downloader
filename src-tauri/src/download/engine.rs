@@ -11,11 +11,12 @@ use std::fs::File;
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
-const DEFAULT_CHUNK_SIZE: u64 = 1024 * 1024;
+const DEFAULT_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_CHUNKS: usize = 64;
-const MIN_CHUNK_SIZE: u64 = 256 * 1024;
+const MIN_CHUNK_SIZE: u64 = 512 * 1024;
 const MAX_RETRIES: u32 = 5;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const BUFFER_SIZE: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStatus {
@@ -83,7 +84,7 @@ impl DownloadTaskInfo {
         if self.total_size == 0 {
             0.0
         } else {
-            (self.downloaded as f64 / self.total_size as f64) * 100.0
+            ((self.downloaded as f64 / self.total_size as f64) * 100.0).min(100.0)
         }
     }
 
@@ -154,10 +155,6 @@ impl FastDownloadEngine {
         Ok((content_length, accepts_ranges, file_name))
     }
 
-    pub fn calculate_chunks(total_size: u64, supports_range: bool) -> Vec<ChunkInfo> {
-        Self::calculate_chunks_with_max(total_size, supports_range, 0)
-    }
-
     pub fn calculate_chunks_with_max(total_size: u64, supports_range: bool, max_threads: usize) -> Vec<ChunkInfo> {
         if !supports_range || total_size == 0 {
             return vec![ChunkInfo {
@@ -169,11 +166,11 @@ impl FastDownloadEngine {
             }];
         }
 
-        let num_chunks = if total_size < MIN_CHUNK_SIZE * 2 {
+        let num_chunks = if total_size < MIN_CHUNK_SIZE {
             1
         } else {
             let optimal = (total_size / DEFAULT_CHUNK_SIZE) as usize;
-            let calculated = optimal.min(MAX_CHUNKS).max(2);
+            let calculated = optimal.min(MAX_CHUNKS).max(4);
             
             if max_threads > 0 {
                 calculated.min(max_threads)
@@ -202,98 +199,6 @@ impl FastDownloadEngine {
                 }
             })
             .collect()
-    }
-
-    pub fn download_chunk(
-        url: &str,
-        chunk: &mut ChunkInfo,
-        file: Arc<Mutex<File>>,
-        cancel_flag: &Arc<AtomicBool>,
-        progress_tx: &mpsc::Sender<u64>,
-    ) -> Result<()> {
-        let mut easy = Easy::new();
-        easy.url(url)?;
-        easy.follow_location(true)?;
-        easy.connect_timeout(CONNECT_TIMEOUT)?;
-        easy.tcp_keepalive(true)?;
-        easy.tcp_keepidle(Duration::from_secs(60))?;
-        easy.tcp_keepintvl(Duration::from_secs(30))?;
-        easy.buffer_size(512 * 1024)?;
-        
-        let mut headers = List::new();
-        headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")?;
-        headers.append("Accept-Encoding: identity")?;
-        headers.append("Connection: keep-alive")?;
-        
-        let range = format!("bytes={}-{}", chunk.start + chunk.downloaded, chunk.end);
-        headers.append(&range)?;
-        easy.http_headers(headers)?;
-        
-        let cancel = cancel_flag.clone();
-        let progress = progress_tx.clone();
-        let downloaded = Arc::new(AtomicU64::new(0));
-        let downloaded_clone = downloaded.clone();
-        
-        {
-            let mut f = file.lock();
-            f.seek(SeekFrom::Start(chunk.start + chunk.downloaded))?;
-        }
-        
-        easy.write_function(move |data| {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(0);
-            }
-            
-            let mut f = file.lock();
-            let written = f.write(data).unwrap_or(0);
-            let _ = progress.blocking_send(written as u64);
-            downloaded_clone.fetch_add(written as u64, Ordering::Relaxed);
-            Ok(written)
-        })?;
-        
-        easy.perform()?;
-        
-        chunk.downloaded += downloaded.load(Ordering::Relaxed);
-        chunk.completed = !cancel_flag.load(Ordering::Relaxed);
-        
-        Ok(())
-    }
-
-    pub fn download_single(
-        url: &str,
-        file: Arc<Mutex<File>>,
-        cancel_flag: &Arc<AtomicBool>,
-        progress_tx: &mpsc::Sender<u64>,
-    ) -> Result<()> {
-        let mut easy = Easy::new();
-        easy.url(url)?;
-        easy.follow_location(true)?;
-        easy.connect_timeout(CONNECT_TIMEOUT)?;
-        easy.tcp_keepalive(true)?;
-        easy.buffer_size(1024 * 1024)?;
-        
-        let mut headers = List::new();
-        headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")?;
-        headers.append("Accept-Encoding: identity")?;
-        headers.append("Connection: keep-alive")?;
-        easy.http_headers(headers)?;
-        
-        let cancel = cancel_flag.clone();
-        let progress = progress_tx.clone();
-        
-        easy.write_function(move |data| {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(0);
-            }
-            let mut f = file.lock();
-            let written = f.write(data).unwrap_or(0);
-            let _ = progress.blocking_send(written as u64);
-            Ok(written)
-        })?;
-        
-        easy.perform()?;
-        
-        Ok(())
     }
 }
 
@@ -337,14 +242,17 @@ impl ActiveDownload {
     }
 
     pub async fn start(&self, progress_tx: mpsc::Sender<DownloadProgress>) -> Result<()> {
+        let task_id;
         {
             let mut info = self.info.write().await;
             info.status = DownloadStatus::Downloading;
             info.error = None;
+            info.downloaded = 0;
+            task_id = info.id.clone();
         }
         self.cancel_flag.store(false, Ordering::SeqCst);
 
-        let (url, supports_range, total_size, temp_path, final_path) = {
+        let (url, supports_range, total_size, temp_path, final_path, chunks) = {
             let info = self.info.read().await;
             (
                 info.url.clone(),
@@ -352,51 +260,51 @@ impl ActiveDownload {
                 info.total_size,
                 info.temp_file_path(),
                 info.file_path(),
+                info.chunks.clone(),
             )
         };
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&temp_path)?;
-        
-        if supports_range && total_size > 0 {
-            file.set_len(total_size)?;
-        }
-        let file = Arc::new(Mutex::new(file));
-
-        let (tx, mut rx) = mpsc::channel::<u64>(2000);
-        let info_clone = self.info.clone();
+        let (tx, mut rx) = mpsc::channel::<u64>(4096);
+        let cancel_flag = self.cancel_flag.clone();
         let progress_tx_clone = progress_tx.clone();
 
         let progress_task = tokio::spawn(async move {
             let mut last_time = Instant::now();
             let mut last_bytes = 0u64;
             let mut speed = 0u64;
+            let mut total_downloaded = 0u64;
 
             while let Some(bytes) = rx.recv().await {
-                let mut info = info_clone.write().await;
-                info.downloaded += bytes;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                
+                total_downloaded += bytes;
 
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_time).as_millis();
 
                 if elapsed >= 100 {
-                    let bytes_diff = info.downloaded.saturating_sub(last_bytes);
+                    let bytes_diff = total_downloaded.saturating_sub(last_bytes);
                     speed = if elapsed > 0 { (bytes_diff * 1000 / elapsed as u64) as u64 } else { 0 };
                     last_time = now;
-                    last_bytes = info.downloaded;
+                    last_bytes = total_downloaded;
                 }
 
+                let progress_percent = if total_size > 0 {
+                    ((total_downloaded as f64 / total_size as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+
                 let progress = DownloadProgress {
-                    task_id: info.id.clone(),
-                    status: info.status,
-                    total_size: info.total_size,
-                    downloaded: info.downloaded,
+                    task_id: task_id.clone(),
+                    status: DownloadStatus::Downloading,
+                    total_size,
+                    downloaded: total_downloaded,
                     speed,
-                    progress_percent: info.progress(),
-                    chunks: info.chunks.clone(),
+                    progress_percent,
+                    chunks: vec![],
                     error: None,
                 };
 
@@ -407,19 +315,45 @@ impl ActiveDownload {
         });
 
         let max_threads = self.max_threads;
-        let result = if supports_range && total_size > 0 {
-            self.download_parallel(&url, file.clone(), &tx, max_threads).await
-        } else {
-            let cancel = self.cancel_flag.clone();
-            let tx_clone = tx.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                FastDownloadEngine::download_single(&url, file, &cancel, &tx_clone)
-            }).await?;
-            res
-        };
+        let cancel_flag = self.cancel_flag.clone();
+        let temp_path_for_download = temp_path.clone();
+        let tx_for_download = tx.clone();
+
+        let download_result = tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .truncate(true)
+                .open(&temp_path_for_download)?;
+            
+            let file = Arc::new(Mutex::new(file));
+
+            let result = if supports_range && total_size > 0 && !chunks.is_empty() {
+                Self::download_parallel_sync(
+                    &url, 
+                    file.clone(), 
+                    &tx_for_download, 
+                    &cancel_flag, 
+                    chunks,
+                    max_threads,
+                    total_size
+                )
+            } else {
+                Self::download_single_sync(&url, file.clone(), &cancel_flag, &tx_for_download)
+            };
+
+            if let Ok(()) = &result {
+                let mut f = file.lock();
+                let _ = f.flush();
+                let _ = f.sync_all();
+            }
+
+            result
+        }).await?;
 
         drop(tx);
-        progress_task.await.ok();
+        let _ = progress_task.await;
 
         if self.cancel_flag.load(Ordering::Relaxed) {
             let mut info = self.info.write().await;
@@ -427,9 +361,12 @@ impl ActiveDownload {
             return Ok(());
         }
 
-        match result {
+        match download_result {
             Ok(()) => {
-                tokio::fs::rename(&temp_path, &final_path).await?;
+                if final_path.exists() {
+                    std::fs::remove_file(&final_path)?;
+                }
+                std::fs::rename(&temp_path, &final_path)?;
 
                 let mut info = self.info.write().await;
                 info.status = DownloadStatus::Completed;
@@ -439,13 +376,13 @@ impl ActiveDownload {
                     task_id: info.id.clone(),
                     status: DownloadStatus::Completed,
                     total_size: info.total_size,
-                    downloaded: info.downloaded,
+                    downloaded: info.total_size,
                     speed: 0,
                     progress_percent: 100.0,
                     chunks: info.chunks.clone(),
                     error: None,
                 };
-                progress_tx.send(progress).await.ok();
+                let _ = progress_tx.send(progress).await;
             }
             Err(e) => {
                 let mut info = self.info.write().await;
@@ -462,90 +399,207 @@ impl ActiveDownload {
                     chunks: info.chunks.clone(),
                     error: info.error.clone(),
                 };
-                progress_tx.send(progress).await.ok();
+                let _ = progress_tx.send(progress).await;
             }
         }
 
         Ok(())
     }
 
-    async fn download_parallel(&self, url: &str, file: Arc<Mutex<File>>, tx: &mpsc::Sender<u64>, max_threads: usize) -> Result<()> {
-        let chunks = self.info.read().await.chunks.clone();
-        let chunks_arc = Arc::new(Mutex::new(chunks));
-        let cancel = self.cancel_flag.clone();
+    fn download_parallel_sync(
+        url: &str,
+        file: Arc<Mutex<File>>,
+        tx: &mpsc::Sender<u64>,
+        cancel_flag: &Arc<AtomicBool>,
+        chunks: Vec<ChunkInfo>,
+        max_threads: usize,
+        total_size: u64,
+    ) -> Result<()> {
+        let chunks_state = Arc::new(Mutex::new(chunks));
         let url = url.to_string();
         let tx = tx.clone();
+        let downloaded_total = Arc::new(AtomicU64::new(0));
 
         let thread_count = if max_threads > 0 {
-            max_threads.min(chunks_arc.lock().len())
+            max_threads.min(chunks_state.lock().len())
         } else {
-            chunks_arc.lock().len()
+            chunks_state.lock().len().min(32)
         };
 
         let mut handles = Vec::new();
 
         for _ in 0..thread_count {
-            let chunks = chunks_arc.clone();
-            let cancel = cancel.clone();
+            let chunks_state = chunks_state.clone();
+            let cancel = cancel_flag.clone();
             let url = url.clone();
             let tx = tx.clone();
             let file = file.clone();
+            let downloaded_total = downloaded_total.clone();
 
-            let handle = tokio::task::spawn_blocking(move || {
+            let handle = std::thread::spawn(move || {
                 loop {
-                    let chunk_index = {
-                        let c = chunks.lock();
-                        c.iter().position(|c| !c.completed).unwrap_or(usize::MAX)
-                    };
-
-                    if chunk_index == usize::MAX || cancel.load(Ordering::Relaxed) {
-                        break;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    
+                    let current = downloaded_total.load(Ordering::Relaxed);
+                    if current >= total_size {
+                        return Ok(());
                     }
 
-                    let mut chunk = {
-                        let c = chunks.lock();
-                        c[chunk_index].clone()
-                    };
-
-                    let chunk_size = chunk.end - chunk.start + 1;
-                    if chunk.downloaded >= chunk_size {
-                        let mut c = chunks.lock();
-                        c[chunk_index].completed = true;
-                        continue;
-                    }
-
-                    for retry in 0..MAX_RETRIES {
-                        if cancel.load(Ordering::Relaxed) {
-                            return Ok::<_, anyhow::Error>(());
+                    let (chunk_idx, chunk_start, chunk_end, chunk_downloaded) = {
+                        let mut state = chunks_state.lock();
+                        let idx = match state.iter().position(|c| !c.completed) {
+                            Some(i) => i,
+                            None => return Ok(()),
+                        };
+                        
+                        let chunk = &state[idx];
+                        let chunk_size = chunk.end - chunk.start + 1;
+                        if chunk.downloaded >= chunk_size {
+                            state[idx].completed = true;
+                            continue;
                         }
+                        
+                        let start = chunk.start;
+                        let end = chunk.end;
+                        let downloaded = chunk.downloaded;
+                        state[idx].completed = true;
+                        (idx, start, end, downloaded)
+                    };
 
-                        let result = FastDownloadEngine::download_chunk(
-                            &url, &mut chunk, file.clone(), &cancel, &tx
-                        );
+                    let result = Self::download_chunk_sync(
+                        &url, 
+                        chunk_start, 
+                        chunk_end, 
+                        chunk_downloaded,
+                        file.clone(), 
+                        &cancel, 
+                        &tx,
+                        &downloaded_total,
+                        total_size
+                    );
 
-                        match result {
-                            Ok(()) => {
-                                let mut c = chunks.lock();
-                                c[chunk_index] = chunk.clone();
-                                break;
-                            }
-                            Err(_e) if retry < MAX_RETRIES - 1 => {
-                                std::thread::sleep(Duration::from_millis(200 * (retry + 1) as u64));
-                            }
-                            Err(e) => return Err(e),
+                    match result {
+                        Ok(bytes_downloaded) => {
+                            downloaded_total.fetch_add(bytes_downloaded, Ordering::Relaxed);
+                            let mut state = chunks_state.lock();
+                            state[chunk_idx].downloaded = bytes_downloaded;
+                            state[chunk_idx].completed = true;
+                        }
+                        Err(e) => {
+                            let mut state = chunks_state.lock();
+                            state[chunk_idx].completed = false;
+                            return Err(e);
                         }
                     }
                 }
-                Ok(())
             });
 
             handles.push(handle);
         }
 
         for handle in handles {
-            handle.await??;
+            handle.join().map_err(|_| anyhow::anyhow!("Thread panicked"))??;
         }
 
+        Ok(())
+    }
+
+    fn download_chunk_sync(
+        url: &str,
+        chunk_start: u64,
+        chunk_end: u64,
+        chunk_downloaded: u64,
+        file: Arc<Mutex<File>>,
+        cancel_flag: &Arc<AtomicBool>,
+        progress_tx: &mpsc::Sender<u64>,
+        downloaded_total: &Arc<AtomicU64>,
+        total_size: u64,
+    ) -> Result<u64> {
+        let mut easy = Easy::new();
+        easy.url(url)?;
+        easy.follow_location(true)?;
+        easy.connect_timeout(CONNECT_TIMEOUT)?;
+        easy.tcp_keepalive(true)?;
+        easy.buffer_size(BUFFER_SIZE)?;
+        
+        let mut headers = List::new();
+        headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")?;
+        headers.append("Connection: keep-alive")?;
+        
+        let range = format!("bytes={}-{}", chunk_start + chunk_downloaded, chunk_end);
+        headers.append(&range)?;
+        easy.http_headers(headers)?;
+        
+        let start_offset = chunk_start + chunk_downloaded;
+        {
+            let mut f = file.lock();
+            f.seek(SeekFrom::Start(start_offset))?;
+        }
+        
+        let cancel = cancel_flag.clone();
+        let progress = progress_tx.clone();
+        let downloaded = downloaded_total.clone();
+        let bytes_written = Arc::new(AtomicU64::new(0u64));
+        let bytes_written_clone = bytes_written.clone();
+        
+        easy.write_function(move |data| {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            
+            let current = downloaded.load(Ordering::Relaxed);
+            if current >= total_size {
+                return Ok(0);
+            }
+            
+            let mut f = file.lock();
+            let written = f.write(data).unwrap_or(0);
+            bytes_written_clone.fetch_add(written as u64, Ordering::Relaxed);
+            let _ = progress.blocking_send(written as u64);
+            Ok(written)
+        })?;
+        
+        easy.perform()?;
+        
+        Ok(bytes_written.load(Ordering::Relaxed))
+    }
+
+    fn download_single_sync(
+        url: &str,
+        file: Arc<Mutex<File>>,
+        cancel_flag: &Arc<AtomicBool>,
+        progress_tx: &mpsc::Sender<u64>,
+    ) -> Result<()> {
+        let mut easy = Easy::new();
+        easy.url(url)?;
+        easy.follow_location(true)?;
+        easy.connect_timeout(CONNECT_TIMEOUT)?;
+        easy.tcp_keepalive(true)?;
+        easy.buffer_size(BUFFER_SIZE)?;
+        
+        let mut headers = List::new();
+        headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")?;
+        headers.append("Connection: keep-alive")?;
+        easy.http_headers(headers)?;
+        
+        let cancel = cancel_flag.clone();
+        let progress = progress_tx.clone();
+        
+        easy.write_function(move |data| {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            
+            let mut f = file.lock();
+            let written = f.write(data).unwrap_or(0);
+            let _ = progress.blocking_send(written as u64);
+            Ok(written)
+        })?;
+        
+        easy.perform()?;
+        
         Ok(())
     }
 

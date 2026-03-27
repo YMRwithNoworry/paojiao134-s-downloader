@@ -45,7 +45,7 @@ impl Default for AppState {
 
 pub struct DownloadState {
     pub app_state: Arc<RwLock<AppState>>,
-    pub active_downloads: Arc<RwLock<HashMap<TaskId, ActiveDownload>>>,
+    pub active_downloads: Arc<RwLock<HashMap<TaskId, Arc<ActiveDownload>>>>,
     pub progress_sender: mpsc::Sender<DownloadProgress>,
 }
 
@@ -82,11 +82,15 @@ impl DownloadState {
         }
     }
 
-    pub async fn set_active_download(&self, id: TaskId, download: ActiveDownload) {
+    pub async fn set_active_download(&self, id: TaskId, download: Arc<ActiveDownload>) {
         self.active_downloads.write().await.insert(id, download);
     }
 
-    pub async fn remove_active_download(&self, id: &str) -> Option<ActiveDownload> {
+    pub async fn get_active_download(&self, id: &str) -> Option<Arc<ActiveDownload>> {
+        self.active_downloads.read().await.get(id).cloned()
+    }
+
+    pub async fn remove_active_download(&self, id: &str) -> Option<Arc<ActiveDownload>> {
         self.active_downloads.write().await.remove(id)
     }
 
@@ -169,28 +173,28 @@ impl DownloadManager {
             .context("Task not found")?;
 
         let max_threads = self.state.get_max_threads().await;
+        let mut download = ActiveDownload::new(task_info);
+        download.set_max_threads(max_threads);
+        let download = Arc::new(download);
 
-        self.state.set_active_download(task_id.to_string(), ActiveDownload::new(task_info.clone())).await;
+        self.state.set_active_download(task_id.to_string(), download.clone()).await;
 
         let state = self.state.clone();
         let task_id_owned = task_id.to_string();
 
         tauri::async_runtime::spawn(async move {
-            if let Some(task_info) = state.get_task(&task_id_owned).await {
-                let mut download = ActiveDownload::new(task_info);
-                download.set_max_threads(max_threads);
-                let progress_tx = state.progress_sender.clone();
-                if let Err(e) = download.start(progress_tx).await {
-                    eprintln!("Download error: {}", e);
-                }
+            let progress_tx = state.progress_sender.clone();
+            if let Err(e) = download.start(progress_tx).await {
+                eprintln!("Download error: {}", e);
             }
+            state.remove_active_download(&task_id_owned).await;
         });
 
         Ok(())
     }
 
     pub async fn pause_download(&self, task_id: &str) -> Result<()> {
-        if let Some(download) = self.state.remove_active_download(task_id).await {
+        if let Some(download) = self.state.get_active_download(task_id).await {
             download.pause();
             self.state.update_task(task_id, |t| {
                 t.status = DownloadStatus::Paused;
@@ -210,16 +214,22 @@ impl DownloadManager {
             anyhow::bail!("Task is not paused");
         }
 
-        let state = self.state.clone();
         let max_threads = self.state.get_max_threads().await;
+        let mut download = ActiveDownload::new(task_info);
+        download.set_max_threads(max_threads);
+        let download = Arc::new(download);
+
+        self.state.set_active_download(task_id.to_string(), download.clone()).await;
+
+        let state = self.state.clone();
+        let task_id_owned = task_id.to_string();
 
         tauri::async_runtime::spawn(async move {
-            let mut download = ActiveDownload::new(task_info);
-            download.set_max_threads(max_threads);
             let progress_tx = state.progress_sender.clone();
             if let Err(e) = download.start(progress_tx).await {
                 eprintln!("Resume error: {}", e);
             }
+            state.remove_active_download(&task_id_owned).await;
         });
 
         Ok(())
