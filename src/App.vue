@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { open } from '@tauri-apps/plugin-dialog'
 
 interface DownloadTask {
   id: string
@@ -36,11 +37,22 @@ interface DownloadProgress {
   error?: string
 }
 
+interface AppSettings {
+  default_download_path: string
+  auto_start_download: boolean
+  max_threads: number
+}
+
 const tasks = ref<DownloadTask[]>([])
 const newUrl = ref('')
 const newFileName = ref('')
-const defaultPath = ref('')
+const settings = ref<AppSettings>({
+  default_download_path: '',
+  auto_start_download: true,
+  max_threads: 0
+})
 const progressMap = ref<Map<string, DownloadProgress>>(new Map())
+const showSettings = ref(false)
 
 let unlisten: (() => void) | null = null
 
@@ -95,6 +107,10 @@ const statusClass = (status: string): string => {
   return map[status] || ''
 }
 
+const threadsText = (threads: number): string => {
+  return threads === 0 ? '自动（最快）' : `${threads} 线程`
+}
+
 async function loadTasks() {
   try {
     tasks.value = await invoke<DownloadTask[]>('get_all_tasks')
@@ -103,11 +119,35 @@ async function loadTasks() {
   }
 }
 
-async function loadDefaultPath() {
+async function loadSettings() {
   try {
-    defaultPath.value = await invoke<string>('get_default_path')
+    settings.value = await invoke<AppSettings>('get_settings')
   } catch (e) {
-    console.error('Failed to get default path:', e)
+    console.error('Failed to load settings:', e)
+  }
+}
+
+async function selectDownloadPath() {
+  try {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: settings.value.default_download_path
+    })
+    if (selected && typeof selected === 'string') {
+      settings.value.default_download_path = selected
+      await invoke('set_default_path', { path: selected })
+    }
+  } catch (e) {
+    console.error('Failed to select path:', e)
+  }
+}
+
+async function saveSettings() {
+  try {
+    await invoke('update_settings', { settings: settings.value })
+  } catch (e) {
+    console.error('Failed to save settings:', e)
   }
 }
 
@@ -168,7 +208,7 @@ async function cancelDownload(taskId: string) {
 
 onMounted(async () => {
   await loadTasks()
-  await loadDefaultPath()
+  await loadSettings()
   
   unlisten = await listen<DownloadProgress>('download-progress', (event) => {
     progressMap.value.set(event.payload.task_id, event.payload)
@@ -190,9 +230,52 @@ onUnmounted(() => {
 <template>
   <div class="app">
     <header class="header">
-      <h1>Turbo Downloader</h1>
+      <div class="header-content">
+        <h1>Turbo Downloader</h1>
+        <button @click="showSettings = !showSettings" class="btn-icon" :class="{ active: showSettings }">
+          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
       <p class="subtitle">极速下载管理器</p>
     </header>
+
+    <div v-if="showSettings" class="settings-panel">
+      <h3>设置</h3>
+      
+      <div class="setting-item">
+        <label>默认保存位置</label>
+        <div class="path-selector">
+          <input type="text" v-model="settings.default_download_path" readonly />
+          <button @click="selectDownloadPath" class="btn btn-small">选择</button>
+        </div>
+      </div>
+
+      <div class="setting-item">
+        <label>
+          <input type="checkbox" v-model="settings.auto_start_download" @change="saveSettings" />
+          添加任务后自动开始下载
+        </label>
+      </div>
+
+      <div class="setting-item">
+        <label>下载线程数</label>
+        <div class="thread-options">
+          <button 
+            v-for="option in [0, 4, 8, 16, 32, 64]" 
+            :key="option"
+            @click="settings.max_threads = option; saveSettings()"
+            class="btn btn-small"
+            :class="{ active: settings.max_threads === option }"
+          >
+            {{ threadsText(option) }}
+          </button>
+        </div>
+        <p class="hint">自动模式会根据文件大小智能选择最优线程数</p>
+      </div>
+    </div>
 
     <div class="add-section">
       <div class="input-row">
@@ -212,9 +295,6 @@ onUnmounted(() => {
         <button @click="addDownload" class="btn btn-primary">
           添加下载
         </button>
-      </div>
-      <div class="path-info">
-        保存路径: {{ defaultPath }}
       </div>
     </div>
 
@@ -315,8 +395,15 @@ body {
 
 .header {
   text-align: center;
-  margin-bottom: 30px;
+  margin-bottom: 20px;
   padding: 20px 0;
+}
+
+.header-content {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 15px;
 }
 
 .header h1 {
@@ -328,8 +415,87 @@ body {
   background-clip: text;
 }
 
+.btn-icon {
+  background: rgba(255, 255, 255, 0.1);
+  border: none;
+  border-radius: 8px;
+  padding: 8px;
+  cursor: pointer;
+  color: #888;
+  transition: all 0.2s;
+}
+
+.btn-icon:hover, .btn-icon.active {
+  background: rgba(255, 255, 255, 0.2);
+  color: #00d4ff;
+}
+
 .subtitle {
   color: #888;
+  margin-top: 5px;
+}
+
+.settings-panel {
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 12px;
+  padding: 20px;
+  margin-bottom: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.settings-panel h3 {
+  margin-bottom: 15px;
+  color: #00d4ff;
+}
+
+.setting-item {
+  margin-bottom: 15px;
+}
+
+.setting-item label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #ccc;
+  cursor: pointer;
+}
+
+.setting-item input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+}
+
+.path-selector {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.path-selector input {
+  flex: 1;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.3);
+  color: #fff;
+}
+
+.thread-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.thread-options .btn.active {
+  background: linear-gradient(90deg, #00d4ff, #7b2cbf);
+  color: #fff;
+}
+
+.hint {
+  font-size: 12px;
+  color: #666;
   margin-top: 5px;
 }
 
@@ -344,7 +510,6 @@ body {
 .input-row {
   display: flex;
   gap: 10px;
-  margin-bottom: 10px;
 }
 
 .url-input {
@@ -369,11 +534,6 @@ body {
 
 .url-input::placeholder,
 .filename-input::placeholder {
-  color: #666;
-}
-
-.path-info {
-  font-size: 12px;
   color: #666;
 }
 

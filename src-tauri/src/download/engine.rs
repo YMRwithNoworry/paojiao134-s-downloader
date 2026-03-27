@@ -12,9 +12,9 @@ use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
 const DEFAULT_CHUNK_SIZE: u64 = 1024 * 1024;
-const MAX_CHUNKS: usize = 32;
+const MAX_CHUNKS: usize = 64;
 const MIN_CHUNK_SIZE: u64 = 256 * 1024;
-const MAX_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +155,10 @@ impl FastDownloadEngine {
     }
 
     pub fn calculate_chunks(total_size: u64, supports_range: bool) -> Vec<ChunkInfo> {
+        Self::calculate_chunks_with_max(total_size, supports_range, 0)
+    }
+
+    pub fn calculate_chunks_with_max(total_size: u64, supports_range: bool, max_threads: usize) -> Vec<ChunkInfo> {
         if !supports_range || total_size == 0 {
             return vec![ChunkInfo {
                 index: 0,
@@ -169,7 +173,13 @@ impl FastDownloadEngine {
             1
         } else {
             let optimal = (total_size / DEFAULT_CHUNK_SIZE) as usize;
-            optimal.min(MAX_CHUNKS).max(2)
+            let calculated = optimal.min(MAX_CHUNKS).max(2);
+            
+            if max_threads > 0 {
+                calculated.min(max_threads)
+            } else {
+                calculated
+            }
         };
 
         let chunk_size = total_size / num_chunks as u64;
@@ -208,11 +218,12 @@ impl FastDownloadEngine {
         easy.tcp_keepalive(true)?;
         easy.tcp_keepidle(Duration::from_secs(60))?;
         easy.tcp_keepintvl(Duration::from_secs(30))?;
-        easy.buffer_size(256 * 1024)?;
+        easy.buffer_size(512 * 1024)?;
         
         let mut headers = List::new();
         headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")?;
         headers.append("Accept-Encoding: identity")?;
+        headers.append("Connection: keep-alive")?;
         
         let range = format!("bytes={}-{}", chunk.start + chunk.downloaded, chunk.end);
         headers.append(&range)?;
@@ -259,11 +270,12 @@ impl FastDownloadEngine {
         easy.follow_location(true)?;
         easy.connect_timeout(CONNECT_TIMEOUT)?;
         easy.tcp_keepalive(true)?;
-        easy.buffer_size(512 * 1024)?;
+        easy.buffer_size(1024 * 1024)?;
         
         let mut headers = List::new();
         headers.append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")?;
         headers.append("Accept-Encoding: identity")?;
+        headers.append("Connection: keep-alive")?;
         easy.http_headers(headers)?;
         
         let cancel = cancel_flag.clone();
@@ -308,6 +320,7 @@ fn urlencoding_decode(s: &str) -> String {
 pub struct ActiveDownload {
     pub info: Arc<RwLock<DownloadTaskInfo>>,
     pub cancel_flag: Arc<AtomicBool>,
+    pub max_threads: usize,
 }
 
 impl ActiveDownload {
@@ -315,31 +328,12 @@ impl ActiveDownload {
         Self {
             info: Arc::new(RwLock::new(info)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            max_threads: 0,
         }
     }
 
-    pub async fn initialize(&self) -> Result<()> {
-        let url = self.info.read().await.url.clone();
-        let (total_size, supports_range, file_name) = FastDownloadEngine::get_file_info(&url)?;
-
-        let mut info = self.info.write().await;
-        info.total_size = total_size;
-        info.supports_range = supports_range;
-
-        if file_name.is_some() && info.file_name.is_empty() {
-            info.file_name = file_name.unwrap();
-        }
-
-        if info.file_name.is_empty() {
-            info.file_name = format!("download_{}", info.id);
-        }
-
-        info.chunks = FastDownloadEngine::calculate_chunks(total_size, supports_range);
-        info.status = DownloadStatus::Pending;
-
-        tokio::fs::create_dir_all(&info.save_path).await?;
-
-        Ok(())
+    pub fn set_max_threads(&mut self, max_threads: usize) {
+        self.max_threads = max_threads;
     }
 
     pub async fn start(&self, progress_tx: mpsc::Sender<DownloadProgress>) -> Result<()> {
@@ -350,7 +344,7 @@ impl ActiveDownload {
         }
         self.cancel_flag.store(false, Ordering::SeqCst);
 
-        let (url, supports_range, total_size, temp_path, final_path, _task_id) = {
+        let (url, supports_range, total_size, temp_path, final_path) = {
             let info = self.info.read().await;
             (
                 info.url.clone(),
@@ -358,7 +352,6 @@ impl ActiveDownload {
                 info.total_size,
                 info.temp_file_path(),
                 info.file_path(),
-                info.id.clone(),
             )
         };
 
@@ -373,7 +366,7 @@ impl ActiveDownload {
         }
         let file = Arc::new(Mutex::new(file));
 
-        let (tx, mut rx) = mpsc::channel::<u64>(1000);
+        let (tx, mut rx) = mpsc::channel::<u64>(2000);
         let info_clone = self.info.clone();
         let progress_tx_clone = progress_tx.clone();
 
@@ -389,9 +382,9 @@ impl ActiveDownload {
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_time).as_millis();
 
-                if elapsed >= 200 {
+                if elapsed >= 100 {
                     let bytes_diff = info.downloaded.saturating_sub(last_bytes);
-                    speed = (bytes_diff * 1000 / elapsed as u64) as u64;
+                    speed = if elapsed > 0 { (bytes_diff * 1000 / elapsed as u64) as u64 } else { 0 };
                     last_time = now;
                     last_bytes = info.downloaded;
                 }
@@ -413,8 +406,9 @@ impl ActiveDownload {
             }
         });
 
+        let max_threads = self.max_threads;
         let result = if supports_range && total_size > 0 {
-            self.download_parallel(&url, file.clone(), &tx).await
+            self.download_parallel(&url, file.clone(), &tx, max_threads).await
         } else {
             let cancel = self.cancel_flag.clone();
             let tx_clone = tx.clone();
@@ -475,16 +469,22 @@ impl ActiveDownload {
         Ok(())
     }
 
-    async fn download_parallel(&self, url: &str, file: Arc<Mutex<File>>, tx: &mpsc::Sender<u64>) -> Result<()> {
+    async fn download_parallel(&self, url: &str, file: Arc<Mutex<File>>, tx: &mpsc::Sender<u64>, max_threads: usize) -> Result<()> {
         let chunks = self.info.read().await.chunks.clone();
         let chunks_arc = Arc::new(Mutex::new(chunks));
         let cancel = self.cancel_flag.clone();
         let url = url.to_string();
         let tx = tx.clone();
 
+        let thread_count = if max_threads > 0 {
+            max_threads.min(chunks_arc.lock().len())
+        } else {
+            chunks_arc.lock().len()
+        };
+
         let mut handles = Vec::new();
 
-        for _ in 0..chunks_arc.lock().len() {
+        for _ in 0..thread_count {
             let chunks = chunks_arc.clone();
             let cancel = cancel.clone();
             let url = url.clone();
@@ -530,7 +530,7 @@ impl ActiveDownload {
                                 break;
                             }
                             Err(_e) if retry < MAX_RETRIES - 1 => {
-                                std::thread::sleep(Duration::from_millis(500 * (retry + 1) as u64));
+                                std::thread::sleep(Duration::from_millis(200 * (retry + 1) as u64));
                             }
                             Err(e) => return Err(e),
                         }

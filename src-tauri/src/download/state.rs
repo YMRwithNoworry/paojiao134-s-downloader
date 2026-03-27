@@ -8,20 +8,37 @@ use tokio::sync::{mpsc, RwLock};
 pub type TaskId = String;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppState {
-    pub tasks: HashMap<TaskId, DownloadTaskInfo>,
+pub struct AppSettings {
     pub default_download_path: String,
+    pub auto_start_download: bool,
+    pub max_threads: usize,
 }
 
-impl Default for AppState {
+impl Default for AppSettings {
     fn default() -> Self {
         let default_path = dirs::download_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
 
         Self {
-            tasks: HashMap::new(),
             default_download_path: default_path,
+            auto_start_download: true,
+            max_threads: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppState {
+    pub tasks: HashMap<TaskId, DownloadTaskInfo>,
+    pub settings: AppSettings,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            tasks: HashMap::new(),
+            settings: AppSettings::default(),
         }
     }
 }
@@ -73,12 +90,36 @@ impl DownloadState {
         self.active_downloads.write().await.remove(id)
     }
 
-    pub async fn set_default_path(&self, path: String) {
-        self.app_state.write().await.default_download_path = path;
+    pub async fn get_settings(&self) -> AppSettings {
+        self.app_state.read().await.settings.clone()
+    }
+
+    pub async fn update_settings(&self, settings: AppSettings) {
+        self.app_state.write().await.settings = settings;
     }
 
     pub async fn get_default_path(&self) -> String {
-        self.app_state.read().await.default_download_path.clone()
+        self.app_state.read().await.settings.default_download_path.clone()
+    }
+
+    pub async fn set_default_path(&self, path: String) {
+        self.app_state.write().await.settings.default_download_path = path;
+    }
+
+    pub async fn get_auto_start(&self) -> bool {
+        self.app_state.read().await.settings.auto_start_download
+    }
+
+    pub async fn set_auto_start(&self, auto_start: bool) {
+        self.app_state.write().await.settings.auto_start_download = auto_start;
+    }
+
+    pub async fn get_max_threads(&self) -> usize {
+        self.app_state.read().await.settings.max_threads
+    }
+
+    pub async fn set_max_threads(&self, max_threads: usize) {
+        self.app_state.write().await.settings.max_threads = max_threads;
     }
 }
 
@@ -99,6 +140,7 @@ impl DownloadManager {
             None => self.state.get_default_path().await,
         };
         let file_name = file_name.unwrap_or_default();
+        let max_threads = self.state.get_max_threads().await;
 
         let mut task_info = DownloadTaskInfo::new(url, file_name, save_path);
 
@@ -112,7 +154,7 @@ impl DownloadManager {
             task_info.file_name = detected_name.unwrap_or_else(|| format!("download_{}", task_info.id));
         }
 
-        task_info.chunks = FastDownloadEngine::calculate_chunks(total_size, supports_range);
+        task_info.chunks = FastDownloadEngine::calculate_chunks_with_max(total_size, supports_range, max_threads);
 
         self.state.add_task(task_info.clone()).await;
 
@@ -126,16 +168,17 @@ impl DownloadManager {
             .await
             .context("Task not found")?;
 
-        let download = ActiveDownload::new(task_info);
+        let max_threads = self.state.get_max_threads().await;
 
-        self.state.set_active_download(task_id.to_string(), download).await;
+        self.state.set_active_download(task_id.to_string(), ActiveDownload::new(task_info.clone())).await;
 
         let state = self.state.clone();
         let task_id_owned = task_id.to_string();
 
         tauri::async_runtime::spawn(async move {
             if let Some(task_info) = state.get_task(&task_id_owned).await {
-                let download = ActiveDownload::new(task_info);
+                let mut download = ActiveDownload::new(task_info);
+                download.set_max_threads(max_threads);
                 let progress_tx = state.progress_sender.clone();
                 if let Err(e) = download.start(progress_tx).await {
                     eprintln!("Download error: {}", e);
@@ -168,9 +211,11 @@ impl DownloadManager {
         }
 
         let state = self.state.clone();
+        let max_threads = self.state.get_max_threads().await;
 
         tauri::async_runtime::spawn(async move {
-            let download = ActiveDownload::new(task_info);
+            let mut download = ActiveDownload::new(task_info);
+            download.set_max_threads(max_threads);
             let progress_tx = state.progress_sender.clone();
             if let Err(e) = download.start(progress_tx).await {
                 eprintln!("Resume error: {}", e);
@@ -194,11 +239,35 @@ impl DownloadManager {
         self.state.get_task(task_id).await
     }
 
+    pub async fn get_settings(&self) -> AppSettings {
+        self.state.get_settings().await
+    }
+
+    pub async fn update_settings(&self, settings: AppSettings) {
+        self.state.update_settings(settings).await;
+    }
+
     pub async fn set_default_path(&self, path: String) {
         self.state.set_default_path(path).await;
     }
 
     pub async fn get_default_path(&self) -> String {
         self.state.get_default_path().await
+    }
+
+    pub async fn get_auto_start(&self) -> bool {
+        self.state.get_auto_start().await
+    }
+
+    pub async fn set_auto_start(&self, auto_start: bool) {
+        self.state.set_auto_start(auto_start).await;
+    }
+
+    pub async fn get_max_threads(&self) -> usize {
+        self.state.get_max_threads().await
+    }
+
+    pub async fn set_max_threads(&self, max_threads: usize) {
+        self.state.set_max_threads(max_threads).await;
     }
 }

@@ -5,4 +5,4 @@ pub use engine::{
     ActiveDownload, ChunkInfo, DownloadProgress, DownloadStatus, DownloadTaskInfo,
     FastDownloadEngine,
 };
-pub use state::{AppState, DownloadManager, DownloadState, TaskId};
+pub use state::{AppSettings, AppState, DownloadManager, DownloadState, TaskId};
